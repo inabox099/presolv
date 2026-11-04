@@ -29,6 +29,7 @@ import json
 from typing import Iterator
 
 import presolv
+import pika
 from _rabbitmq_common import REQUEST_QUEUE, RESPONSE_QUEUE, connect
 
 
@@ -39,8 +40,10 @@ def from_rabbitmq(queue_name: str) -> Iterator[presolv.Query]:
     channel = connection.channel()
     channel.queue_declare(queue=queue_name, durable=True)
     try:
-        for _method, _properties, body in channel.consume(queue_name, auto_ack=True):
-            yield presolv.Query(qname=body.decode())
+        for _method, properties, body in channel.consume(queue_name, auto_ack=True):
+            yield presolv.Query(
+                qname=body.decode(), metadata={"probe_id": properties.correlation_id}
+            )
     finally:
         connection.close()
 
@@ -54,9 +57,18 @@ def main() -> None:
 
     def on_result(result: presolv.Result) -> None:
         nonlocal count
-        payload = {"error": str(result.error)} if result.error is not None else result.response
+        payload = {
+            "status": result.status.value,
+            "metadata": result.metadata,
+            "response": result.response,
+            "error": str(result.error) if result.error is not None else None,
+        }
+        probe_id = result.metadata["probe_id"]
+        if probe_id is not None and not isinstance(probe_id, str):
+            raise TypeError("RabbitMQ probe_id must be a string or None")
         channel.basic_publish(
-            exchange="", routing_key=RESPONSE_QUEUE, body=json.dumps(payload).encode()
+            exchange="", routing_key=RESPONSE_QUEUE, body=json.dumps(payload).encode(),
+            properties=pika.BasicProperties(correlation_id=probe_id),
         )
         count += 1
         print(f"[{result.index}] resolved -> published to {RESPONSE_QUEUE!r}")

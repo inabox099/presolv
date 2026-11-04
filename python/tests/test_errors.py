@@ -33,5 +33,6 @@ def test_lame_error_has_absolute_retry_at_and_nameservers():
     assert before + 9.5 <= e.retry_at <= time.time() + 10.5
 
 
-def test_unknown_kind_falls_back_to_base():
-    assert type(errors.from_native("???", "m", 0, [], 0.0)) is errors.PresolvError
+def test_unknown_kind_surfaces_boundary_error():
+    with pytest.raises(RuntimeError, match="unknown native error kind"):
+        errors.from_native("???", "m", 0, [], 0.0)

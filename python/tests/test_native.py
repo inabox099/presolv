@@ -1,3 +1,4 @@
+import json
 import time
 
 import dns.message
@@ -25,17 +26,24 @@ def _engine(ns_list, **kw):
     return _presolv.NativeEngine(**args)
 
 
-def test_roundtrip_returns_wire_and_metadata(mock_dns):
+@pytest.mark.parametrize("metadata", [
+    {"probe_id": 2**100, "context": {"tags": ["test", None, True], "weight": 1.5}},
+    {"probe_id": "unicode-\u00e9", "nested": {"$serde_json::private::Number": "42"}},
+    {"$serde_json::private::Number": "42"},
+    {"numbers": [-2**100, 1e308, 1e-300, -0.0]},
+])
+def test_roundtrip_returns_wire_and_metadata(mock_dns, metadata):
     mock = mock_dns()
     eng = _engine([mock.ns])
     s = eng.session()
     q = dns.message.make_query("example.com", "A")
-    s.submit(5, q.to_wire(), None, "udp")
-    index, wire, kind, message, ns, proto, rtt_ms, lame_ns, lame_in = _wait(s)
+    s.submit(5, q.to_wire(), None, "udp", json.dumps(metadata))
+    index, wire, kind, message, ns, proto, rtt_ms, lame_ns, lame_in, metadata_json = _wait(s)
     assert (index, kind, proto) == (5, None, "udp")
     assert ns == f"127.0.0.1:{mock.port}"
     assert rtt_ms > 0
     assert dns.message.from_wire(wire).id == q.id
+    assert json.loads(metadata_json) == metadata
     eng.close()
 
 
@@ -50,9 +58,11 @@ def test_error_is_reported_as_kind(mock_dns):
     mock = mock_dns()
     eng = _engine([mock.ns], timeout=0.2)
     s = eng.session()
-    s.submit(0, dns.message.make_query("drop.example.com", "A").to_wire(), None, "udp")
+    s.submit(0, dns.message.make_query("drop.example.com", "A").to_wire(), None, "udp",
+             '{"probe_id": "timed-out"}')
     raw = _wait(s)
     assert raw[1] is None and raw[2] == "timeout"
+    assert json.loads(raw[9]) == {"probe_id": "timed-out"}
     eng.close()
 
 
@@ -98,3 +108,32 @@ def test_system_nameservers_returns_list_of_pairs():
     got = _presolv.system_nameservers()
     assert isinstance(got, list)
     assert all(isinstance(ip, str) and port == 53 for ip, port in got)
+
+
+@pytest.mark.parametrize("metadata", [
+    "not json", "[]", "null", "42", '{"x": NaN}', '{"x": Infinity}',
+    '{"nested": [1e9999]}',
+    '{"x": ' + "[" * 128 + "0" + "]" * 128 + "}",
+])
+def test_native_rejects_invalid_metadata(mock_dns, metadata):
+    eng = _engine([mock_dns().ns])
+    try:
+        with pytest.raises(ValueError, match="metadata"):
+            eng.session().submit(
+                0, dns.message.make_query("example.com", "A").to_wire(), None, "udp", metadata
+            )
+    finally:
+        eng.close()
+
+
+def test_native_accepts_metadata_at_nesting_limit(mock_dns):
+    eng = _engine([mock_dns().ns])
+    try:
+        session = eng.session()
+        metadata_json = '{"x": ' + "[" * 127 + "0" + "]" * 127 + "}"
+        session.submit(
+            0, dns.message.make_query("example.com", "A").to_wire(), None, "udp", metadata_json
+        )
+        assert json.loads(_wait(session)[9]) == json.loads(metadata_json)
+    finally:
+        eng.close()

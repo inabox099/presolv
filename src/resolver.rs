@@ -113,11 +113,17 @@ impl Engine {
     }
 
     pub async fn execute(&self, req: Request) -> Outcome {
+        let mut outcome = self.execute_inner(&req).await;
+        outcome.metadata = req.metadata;
+        outcome
+    }
+
+    async fn execute_inner(&self, req: &Request) -> Outcome {
         let base = self.rr.fetch_add(1, Ordering::Relaxed);
         let mut last: Option<Outcome> = None;
 
         for attempt in 0..=self.cfg.retries {
-            let target = match self.pick(&req, base, attempt) {
+            let target = match self.pick(req, base, attempt) {
                 Pick::Server(a) => a,
                 Pick::Lame {
                     nameservers,
@@ -129,6 +135,7 @@ impl Engine {
                         nameserver: nameservers.first().copied(),
                         protocol: req.protocol,
                         rtt_ms: 0.0,
+                        metadata: Default::default(),
                         result: Err(PresolvError::Lame {
                             nameservers,
                             retry_in,
@@ -141,6 +148,7 @@ impl Engine {
                         nameserver: None,
                         protocol: req.protocol,
                         rtt_ms: 0.0,
+                        metadata: Default::default(),
                         result: Err(PresolvError::Network("no nameservers configured".into())),
                     });
                 }
@@ -171,6 +179,7 @@ impl Engine {
                 nameserver: Some(target),
                 protocol: req.protocol,
                 rtt_ms,
+                metadata: Default::default(),
             });
             if !retryable {
                 break;

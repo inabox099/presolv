@@ -1,13 +1,14 @@
 from typing import Optional
 
-RawResult = tuple[int, Optional[bytes], Optional[str], str, str, str, float, list[str], float]
+RawResult = tuple[int, Optional[bytes], Optional[str], str, str, str, float, list[str], float, str]
 
 def native_version() -> str: ...
 def system_nameservers() -> list[tuple[str, int]]: ...
 
 class Session:
     def submit(
-        self, index: int, wire: bytes, nameserver: Optional[tuple[str, int]], protocol: str
+        self, index: int, wire: bytes, nameserver: Optional[tuple[str, int]], protocol: str,
+        metadata_json: str = "{}",
     ) -> None: ...
     def next(self, timeout: float) -> Optional[RawResult]: ...
     def close(self) -> None: ...

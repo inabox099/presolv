@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import random
 import time
+import uuid
+
+import pika
 
 from _rabbitmq_common import REQUEST_QUEUE, connect
 
@@ -41,9 +44,13 @@ def main() -> None:
     try:
         while True:
             hostname = random.choice(HOSTNAME_POOL)
-            channel.basic_publish(exchange="", routing_key=REQUEST_QUEUE, body=hostname.encode())
+            probe_id = str(uuid.uuid4())
+            channel.basic_publish(
+                exchange="", routing_key=REQUEST_QUEUE, body=hostname.encode(),
+                properties=pika.BasicProperties(correlation_id=probe_id),
+            )
             count += 1
-            print(f"[{count}] published {hostname!r}")
+            print(f"[{count}] published {hostname!r} (probe {probe_id})")
             time.sleep(random.uniform(*PUBLISH_INTERVAL_RANGE))
     except KeyboardInterrupt:
         print(f"\nstopped after publishing {count} queries")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import threading
 from typing import Callable, Iterable, Iterator, Literal, Optional, Sequence, Tuple, Union
 
@@ -9,8 +10,7 @@ import dns.message
 from . import _presolv
 from . import errors
 from ._convert import convert_response
-from .errors import PresolvError
-from .query import Query, coerce_query
+from .query import Query, coerce_query, snapshot_metadata
 from .result import Result
 
 NameServer = Union[str, Tuple[str, int]]
@@ -70,7 +70,8 @@ class _ResultIterator:
                     query = coerce_query(item)
                     wire = query.message.to_wire()
                     ns = None if query.nameserver is None else (query.nameserver, query.port or 53)
-                    self._session.submit(index, wire, ns, query.protocol)
+                    metadata_json = json.dumps(snapshot_metadata(query.metadata), allow_nan=False)
+                    self._session.submit(index, wire, ns, query.protocol, metadata_json)
                     submitted = True
                 finally:
                     if not submitted:
@@ -110,8 +111,6 @@ class _ResultIterator:
                 self._consumed += 1
             self._sem.release()
             result = self._r._build_result(raw)
-            if result.error is not None and self._r._raise_on_error:
-                raise result.error
             return result
 
     def close(self) -> None:
@@ -142,7 +141,6 @@ class Resolver:
         idle_timeout: float = 60.0,
         concurrency: int = 1000,
         response_format: Literal["message", "dict"] = "message",
-        raise_on_error: bool = False,
         blacklist_after: Optional[int] = 5,
         blacklist_duration: float = 30.0,
         worker_threads: Optional[int] = None,
@@ -158,7 +156,6 @@ class Resolver:
         )
         self._concurrency = concurrency
         self._response_format = response_format
-        self._raise_on_error = raise_on_error
         self._closed = False
         self._native = _presolv.NativeEngine(
             ns, timeout, retries, rate_limit, burst, pool_size, idle_timeout,
@@ -184,8 +181,6 @@ class Resolver:
                     result = next(it)
                 except StopIteration:
                     return
-                except PresolvError:
-                    raise  # raise_on_error=True: per-query failure propagates (spec §5.4)
                 except Exception as exc:  # source / engine failure
                     if on_error is None:
                         raise
@@ -214,8 +209,10 @@ class Resolver:
             pass
 
     # -- internals ------------------------------------------------------------
-    def _build_result(self, raw) -> Result:
-        index, wire, kind, message, ns, proto, rtt_ms, lame_ns, lame_in = raw
+    def _build_result(self, raw: _presolv.RawResult) -> Result:
+        index, wire, kind, message, ns, proto, rtt_ms, lame_ns, lame_in, metadata_json = raw
+        if (wire is None) == (kind is None):
+            raise RuntimeError("native result requires exactly one of response or error kind")
         response = error = None
         if wire is not None:
             try:
@@ -224,5 +221,7 @@ class Resolver:
                 exc.index = index
                 error = exc
         else:
+            assert kind is not None
             error = errors.from_native(kind, message, index, lame_ns, lame_in)
-        return Result(response, error, ns, proto, rtt_ms, index)
+        metadata = snapshot_metadata(json.loads(metadata_json))
+        return Result(response, error, ns, proto, rtt_ms, index, metadata)

@@ -70,3 +70,57 @@ def test_coerce_bare_message():
 def test_coerce_rejects_other_types():
     with pytest.raises(TypeError):
         coerce_query("example.com")
+
+
+def test_metadata_is_a_deep_snapshot():
+    metadata = {"probe_id": 2**100, "context": {"tags": ["first"]}}
+    q = Query(qname="example.com", metadata=metadata)
+    metadata["context"]["tags"].append("later")
+    metadata["probe_id"] = "changed"
+    assert q.metadata == {"probe_id": 2**100, "context": {"tags": ["first"]}}
+
+
+def test_metadata_defaults_are_independent():
+    first, second = Query(qname="a.com"), Query(qname="b.com")
+    first.metadata["probe_id"] = "first"
+    assert second.metadata == {}
+    assert coerce_query(dns.message.make_query("c.com", "A")).metadata == {}
+
+
+@pytest.mark.parametrize("bad", [
+    None, [], {"x": object()}, {1: "not a string"},
+    {"nested": [{1: "bad"}]}, {"x": (1, 2)}, {"x": {1, 2}},
+])
+def test_metadata_rejects_non_json_types(bad):
+    with pytest.raises(TypeError, match="metadata"):
+        Query(qname="example.com", metadata=bad)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_metadata_rejects_nonfinite_numbers(bad):
+    with pytest.raises(ValueError, match="finite"):
+        Query(qname="example.com", metadata={"nested": [bad]})
+
+
+def test_metadata_rejects_cycles_but_allows_shared_containers():
+    items = []
+    items.append(items)
+    with pytest.raises(ValueError, match="cycles"):
+        Query(qname="example.com", metadata={"items": items})
+    root = {}
+    root["self"] = root
+    with pytest.raises(ValueError, match="cycles"):
+        Query(qname="example.com", metadata=root)
+    shared = ["tag"]
+    q = Query(qname="example.com", metadata={"a": shared, "b": shared})
+    assert q.metadata == {"a": ["tag"], "b": ["tag"]}
+    assert q.metadata["a"] is not q.metadata["b"]
+
+
+def test_metadata_nesting_limit():
+    nested = 0
+    for _ in range(127):
+        nested = [nested]
+    assert Query(qname="example.com", metadata={"nested": nested}).metadata["nested"] == nested
+    with pytest.raises(ValueError, match="nesting"):
+        Query(qname="example.com", metadata={"nested": [nested]})

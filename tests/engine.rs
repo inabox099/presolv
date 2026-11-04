@@ -16,6 +16,11 @@ fn req(index: usize, tag: u8, ns: Option<SocketAddr>, protocol: Protocol) -> Req
         wire: query(0x0042, tag),
         nameserver: ns,
         protocol,
+        metadata: serde_json::from_value(serde_json::json!({
+            "probe_id": index,
+            "context": {"tags": ["test", null, true], "weight": 1.5}
+        }))
+        .unwrap(),
     }
 }
 
@@ -33,10 +38,15 @@ async fn success_returns_response_with_original_id_and_metadata() {
     let m = Mock::spawn(echo_handler()).await;
     let e = Engine::new(fast(vec![m.addr]));
     for proto in [Protocol::Udp, Protocol::Tcp] {
-        let o = e.execute(req(7, b'a', None, proto)).await;
+        let request = req(7, b'a', None, proto);
+        let metadata = request.metadata.clone();
+        let o = e.execute(request).await;
         assert_eq!(o.index, 7);
         assert_eq!(o.nameserver, Some(m.addr));
         assert_eq!(o.protocol, proto);
+        assert_eq!(o.status().as_str(), "success");
+        assert_eq!(o.metadata["probe_id"], 7);
+        assert_eq!(o.metadata, metadata);
         assert!(o.rtt_ms > 0.0);
         let r = o.result.unwrap();
         assert_eq!(&r[0..2], &[0x00, 0x42]);
@@ -52,9 +62,28 @@ async fn timeout_is_retried_retries_times_then_reported() {
     });
     let o = e.execute(req(0, b'a', None, Protocol::Udp)).await;
     assert_eq!(o.result, Err(PresolvError::Timeout));
+    assert_eq!(o.status().as_str(), "timeout");
+    assert_eq!(o.metadata["probe_id"], 0);
     assert_eq!(m.received(), 3, "1 attempt + 2 retries");
     // rtt is the FINAL attempt only (~150ms), not the cumulative ~450ms
     assert!(o.rtt_ms >= 100.0 && o.rtt_ms < 300.0, "{}", o.rtt_ms);
+}
+
+#[tokio::test]
+async fn blacklist_during_retries_preserves_last_timeout_and_metadata() {
+    let m = Mock::spawn(drop_handler()).await;
+    let e = Engine::new(EngineConfig {
+        retries: 2,
+        blacklist_after: Some(1),
+        ..fast(vec![m.addr])
+    });
+    let request = req(9, b'a', None, Protocol::Udp);
+    let metadata = request.metadata.clone();
+    let o = e.execute(request).await;
+    assert_eq!(o.status().as_str(), "timeout");
+    assert_eq!(o.result, Err(PresolvError::Timeout));
+    assert_eq!(o.metadata, metadata);
+    assert_eq!(m.received(), 1);
 }
 
 #[tokio::test]
@@ -67,6 +96,8 @@ async fn retry_fails_over_to_next_nameserver() {
     });
     let o = e.execute(req(0, b'a', None, Protocol::Udp)).await; // round-robin base 0 => bad first
     assert!(o.result.is_ok());
+    assert_eq!(o.status().as_str(), "success");
+    assert_eq!(o.metadata["probe_id"], 0);
     assert_eq!(o.nameserver, Some(good.addr));
     assert_eq!(bad.received(), 1);
     assert_eq!(good.received(), 1);
@@ -117,6 +148,8 @@ async fn protocol_error_is_not_retried_and_does_not_count_as_lame() {
             "{:?}",
             o.result
         );
+        assert_eq!(o.status().as_str(), "protocol");
+        assert_eq!(o.metadata["probe_id"], 0);
     }
     assert_eq!(
         m.received(),
@@ -138,6 +171,8 @@ async fn network_error_is_retried() {
     });
     let o = e.execute(req(0, b'a', None, Protocol::Tcp)).await;
     assert!(matches!(o.result, Err(PresolvError::Network(_))));
+    assert_eq!(o.status().as_str(), "network");
+    assert_eq!(o.metadata["probe_id"], 0);
 }
 
 #[tokio::test]
@@ -157,6 +192,8 @@ async fn blacklist_then_fail_fast_then_recover() {
 
     // all defaults blacklisted => fail fast, no network
     let o = e.execute(req(0, b'a', None, Protocol::Udp)).await;
+    assert_eq!(o.status().as_str(), "lame");
+    assert_eq!(o.metadata["probe_id"], 0);
     match o.result {
         Err(PresolvError::Lame {
             nameservers,
@@ -251,6 +288,7 @@ async fn no_nameservers_configured_is_network_error() {
     let e = Engine::new(fast(vec![]));
     let o = e.execute(req(0, b'a', None, Protocol::Udp)).await;
     assert!(matches!(o.result, Err(PresolvError::Network(_))));
+    assert_eq!(o.metadata["probe_id"], 0);
 }
 
 #[tokio::test]
@@ -268,6 +306,8 @@ async fn pool_exhaustion_is_reported_and_not_retried() {
     tokio::time::sleep(Duration::from_millis(30)).await; // slot held, query in flight
     let o = e.execute(req(1, b'a', Some(m2.addr), Protocol::Udp)).await;
     assert_eq!(o.result, Err(PresolvError::PoolExhausted));
+    assert_eq!(o.status().as_str(), "pool_exhausted");
+    assert_eq!(o.metadata["probe_id"], 1);
     assert_eq!(m2.received(), 0);
     let _ = busy.await;
 }

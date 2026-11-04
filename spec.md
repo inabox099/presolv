@@ -45,6 +45,14 @@ flowchart LR
 - input: raw wire bytes (`bytes`) + `nameserver` (`str`) + `protocol` (`str`) + per-call overrides (timeout/retries)
 - output: raw wire bytes (`bytes`) on success, or a structured error, plus transport metadata (elapsed time, which nameserver/protocol was used, correlation index)
 
+Caller-supplied metadata is an opaque JSON object to the engine: it is carried
+from request to outcome unchanged and never placed on the DNS wire. Rust
+`Request` and `Outcome` expose `metadata: Metadata`, where `Metadata` is
+`serde_json::Map<String, serde_json::Value>`. Arbitrary-precision JSON numbers
+preserve large integer correlation IDs. `Outcome::status()` derives a
+`#[non_exhaustive] OutcomeStatus` from its typed result; `as_str()` matches the
+Python status values in §5.5. Rust callers must include a wildcard match arm.
+
 One narrow exception: the Rust core reads and rewrites the 2-byte DNS message ID in the wire header for response correlation on shared connections (see §6). It never parses or constructs any other part of the message.
 
 All conversion between `dns.message.Message` objects (or the `dict` response format) and wire bytes happens in the pure-Python shim (`presolv/__init__.py` and `presolv/_convert.py`). This keeps the native extension's PyO3 surface small and reusable, and keeps all `dnspython` version compatibility concerns in Python.
@@ -98,7 +106,6 @@ class Resolver:
         idle_timeout: float = 60.0,
         concurrency: int = 1000,
         response_format: Literal["message", "dict"] = "message",
-        raise_on_error: bool = False,
         blacklist_after: int | None = 5,
         blacklist_duration: float = 30.0,
         worker_threads: int | None = None,
@@ -116,7 +123,6 @@ class Resolver:
 | `idle_timeout` | `60.0` | Seconds a pooled connection may sit idle before being evicted. |
 | `concurrency` | `1000` | Maximum number of in-flight queries. A query counts as in-flight from submission until its `Result` is consumed by the caller (yielded by the iterator or delivered to `on_result`) — the output channel is bounded by the same budget, so a slow consumer applies backpressure all the way back to the input side and total buffered results stay bounded. Submitting a new query blocks (GIL released) once this many are in flight. Independent of `pool_size`. |
 | `response_format` | `"message"` | `"message"` → results carry `dns.message.Message` objects. `"dict"` → results carry a nested dict (see §5.7). |
-| `raise_on_error` | `False` | `False` (default): failures are captured in `Result.error`, iteration continues. `True`: `__next__` raises the corresponding `PresolvError` subclass instead. The raised exception carries the failed query's `index` (as `exc.index`). The iterator remains usable after an exception: catching it and calling `__next__` again continues with the remaining results. |
 | `blacklist_after` | `5` | Number of *consecutive* failed attempts (timeout or network error) to a given nameserver before it is blacklisted. Counted per attempt, so retries count individually. `None` or `0` disables lame-server detection. See §9. |
 | `blacklist_duration` | `30.0` | Seconds a blacklisted nameserver stays blacklisted before queries may be sent to it again. |
 | `worker_threads` | `None` | Number of OS threads for the internal tokio runtime. `None` → number of CPUs. |
@@ -142,8 +148,10 @@ class Query:
     checking_disabled: bool = False
     dnssec_ok: bool = False
     flags: int = 0
+    metadata: Metadata = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", snapshot_metadata(self.metadata))
         if self.protocol not in ("udp", "tcp"):
             raise ValueError(f"unsupported protocol: {self.protocol!r}")
         if self.nameserver is not None:
@@ -175,6 +183,24 @@ class Query:
 - `checking_disabled`: sets the `CD` (Checking Disabled) header bit, asking the server to skip DNSSEC validation. Defaults to `False`. Ignored when `message` is provided.
 - `dnssec_ok`: attaches an EDNS OPT record with the `DO` bit set, requesting DNSSEC records in the response (equivalent to `dns.message.make_query(..., want_dnssec=True)`). Defaults to `False`. Ignored when `message` is provided.
 - `flags`: additional raw header flag bits (e.g. `dns.flags.AD`) OR'd onto the generated message, for less common flags not exposed as a dedicated field above. Applied *before* the dedicated flag fields, so `recursion_desired` / `checking_disabled` always take precedence over bits in `flags`. Defaults to `0`. Ignored when `message` is provided.
+- `metadata`: caller-supplied dictionary for distributed correlation, e.g.
+  `{"probe_id": "probe-001", "context": {"region": "west"}}`. Defaults to an
+  independent empty dictionary. Keys must be strings at every depth; values
+  may be `None`, booleans, integers, finite floats, strings, lists, and further
+  string-keyed dictionaries. Unsupported types/non-string keys raise
+  `TypeError`; cycles/non-finite floats raise `ValueError`. No lossy coercion is
+  performed. Nesting is limited to 128 containers including the root dictionary;
+  exceeding this limit raises `ValueError`. Construction validates and deeply
+  copies metadata, including nested containers. Submission revalidates and takes an owned snapshot, so
+  later mutation of either the original dictionary or a submitted Query
+  cannot change an in-flight request's correlation data. Repeated Query use
+  and different results do not share metadata containers. Bare Messages
+  receive empty metadata.
+
+`JSONValue` and `Metadata` are public typing aliases:
+`JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]`
+and `Metadata = dict[str, JSONValue]` (implemented using Python 3.9-compatible
+typing syntax). `snapshot_metadata` above denotes the validation/copy helper.
 
 After construction, `query.message` is always a resolved `dns.message.Message` regardless of which constructor form was used — the engine only ever serializes `query.message`.
 
@@ -209,7 +235,7 @@ def resolve(
 - Each input item is a `Query` (or a bare `Message`, treated as `Query(message)`) — see §5.2.
 - `queries` may be a `list`, a generator, or any iterable — including a generator that pulls from a queue or a broker consumer. Presolv does not materialize it eagerly; it is drained incrementally, bounded by `concurrency`.
 - The input iterable is drained by a **dedicated feeder thread** spawned by the Python shim, not by the result iterator's `__next__`. This decouples input from output: a source that blocks (e.g. a broker consumer waiting on an empty topic) never delays delivery of already-completed results. Exceptions raised by the source iterable are re-raised from the result iterator's `__next__` after all already-submitted queries have been drained.
-- Results are yielded in **completion order**, not input order, to maximize throughput. Each `Result` carries an `index` matching the input item's position, so callers needing to correlate back to the original input (e.g. to ack a specific broker message) can do so.
+- Results are yielded in **completion order**, not input order, to maximize throughput. Each `Result` carries an `index` matching the input item's position and the submitted `metadata`. Use metadata probe IDs for correlation across distributed services and resolver calls, where indices alone are not unique.
 - Iteration ends (`StopIteration`) once `queries` is exhausted and all submitted queries have produced a result.
 - Abandoning the iterator early (e.g. `break`, or dropping it) stops the feeder thread, cancels in-flight queries best-effort, and releases their `concurrency` slots.
 
@@ -227,7 +253,7 @@ def resolve_stream(
 - A blocking, callback-driven variant of `resolve`, built on the same engine. Intended for broker consume-loops where the caller wants to perform an action (e.g. commit a Kafka offset, `ack` a RabbitMQ message) immediately after each result is available, rather than pulling from an iterator.
 - `on_result` is invoked once per completed query, in completion order, with the corresponding `Result`.
 - `source` is drained by the same dedicated feeder thread mechanism as `resolve` (see §5.3).
-- `on_error`, if provided, is invoked for engine-level errors that are not tied to a specific query (e.g. unexpected internal failures) **and for failures raised by iterating `source` itself** (otherwise such failures propagate), after which draining stops; per-query failures are still delivered via `Result.error` inside `on_result` unless `raise_on_error=True`, in which case they propagate out of `resolve_stream`. When an exception propagates out of `resolve_stream` (from `raise_on_error=True` or from `on_result` itself raising), draining of `source` stops, in-flight queries are cancelled best-effort, and their results are discarded.
+- `on_error`, if provided, is invoked for engine-level errors that are not tied to a specific query (e.g. unexpected internal failures) **and for failures raised by iterating or validating `source` itself** (otherwise such failures propagate), after which draining stops. Per-query failures always reach `on_result` with status, error, and metadata. Source exceptions, even those using a PresolvError subclass, are not per-query results. If `on_result` itself raises, the exception propagates, draining stops, and in-flight queries are cancelled best-effort.
 - Presolv ships no broker-specific code for this method — see §11 for usage patterns.
 
 ### 5.5 `Result`
@@ -241,11 +267,46 @@ class Result:
     protocol: str
     rtt_ms: float
     index: int
+    metadata: Metadata
+
+    @property
+    def status(self) -> ResultStatus: ...
 ```
 
 - `rtt_ms`: round-trip time of the **final attempt only** (not cumulative across retries), in milliseconds.
 - `nameserver` / `protocol`: the nameserver and protocol actually used for the final attempt.
 - Exactly one of `response` / `error` is non-`None` (unless the response itself encodes a DNS-level failure such as `SERVFAIL`, which is still a valid `response`, not an `error` — see §10).
+- `metadata`: an owned copy of the submitted JSON dictionary on both success
+  and failure, including failures before any network attempt.
+- `status`: derived, read-only `ResultStatus` (`class ResultStatus(str, Enum)`,
+  compatible with Python 3.9). Its stable values and error mappings are:
+
+| Enum member | String value | Error |
+|---|---|---|
+| `SUCCESS` | `success` | `None` |
+| `TIMEOUT` | `timeout` | `DnsTimeoutError` |
+| `NETWORK` | `network` | `NetworkError` |
+| `PROTOCOL` | `protocol` | `ProtocolError` |
+| `POOL_EXHAUSTED` | `pool_exhausted` | `ConnectionPoolExhausted` |
+| `LAME` | `lame` | `LameServerError` |
+
+Status classifies the final outcome, not intermediate attempts: successful
+failover is `success`; initial blacklisting is `lame`. If a real attempt fails
+and subsequent selection finds only blacklisted servers, the last real
+failure is preserved. Python response-conversion errors are `protocol`.
+Valid DNS responses, including NXDOMAIN and SERVFAIL, are `success`.
+
+The enum itself serializes as its string value with `json.dumps`; use
+`result.status.value` for explicit string access. Future releases may add
+categories; consumers must explicitly handle unrecognized status strings.
+Unknown native error kinds raise an explicit boundary error rather than being
+silently treated as success or an unrelated category.
+
+Migration: `raise_on_error` has been removed from `Resolver`. All completed
+per-query outcomes are returned as results. The typed error objects below are
+retained for inspecting `result.error`; source/validation, callback, and
+engine-level exceptions remain exceptions. `response_format` still controls
+only `result.response`, not a serialized whole-result envelope.
 
 ### 5.6 Exceptions (`presolv.errors`)
 
@@ -366,7 +427,7 @@ When `Resolver(nameservers=None)`, the OS system resolver configuration is read 
 - A successful response resets that nameserver's consecutive-failure counter to zero.
 - Once the counter reaches `blacklist_after`, the nameserver is blacklisted for `blacklist_duration` seconds. On expiry the counter is reset to zero and the server is eligible again (no probing/half-open state in v1).
 - While blacklisted, **no queries are sent to that nameserver**:
-  - A `Query` that pins a blacklisted nameserver fails fast with `LameServerError` (no network attempt, no retries; delivered via `Result.error` or raised, per `raise_on_error`).
+  - A `Query` that pins a blacklisted nameserver fails fast with `LameServerError` (no network attempt, no retries; delivered via `Result.error` with status `lame` and metadata).
   - If **all** resolver-default nameservers are blacklisted, queries relying on the defaults likewise fail fast with `LameServerError`.
   - Fail-fast `LameServerError` results consume **no** rate-limiter token and no pooled connection.
   - `LameServerError` failures do not themselves modify health state.
@@ -375,16 +436,16 @@ When `Resolver(nameservers=None)`, the OS system resolver configuration is read 
 
 ## 10. Error handling matrix
 
-| Case | Exception type | Default behavior (`raise_on_error=False`) | With `raise_on_error=True` |
+| Case | Error type | Behavior | Status |
 |---|---|---|---|
-| No response within `timeout` (after retries) | `DnsTimeoutError` | `Result.error` set, `Result.response` is `None` | raised from `__next__` |
-| Connection refused / unreachable nameserver | `NetworkError` | `Result.error` set | raised |
-| Connection pool saturated beyond `timeout` | `ConnectionPoolExhausted` (not retried) | `Result.error` set | raised |
-| Unsupported `protocol` string | `ValueError` at `Query` construction (§5.2) | raised immediately, never reaches the engine | same |
-| Malformed/unparseable wire response from server | `ProtocolError` (not retried) | `Result.error` set | raised |
-| Target nameserver blacklisted (pinned, or all defaults blacklisted) | `LameServerError` (not retried, no network attempt) | `Result.error` set | raised |
-| UDP response with TC (truncated) flag set | — (not an error) | `Result.response` is a normal `Message`/`dict` with TC set; no automatic TCP fallback (§8) | same |
-| Valid DNS response with `NXDOMAIN` / `SERVFAIL` / other RCODE | — (not an error) | `Result.response` is a normal `Message`/`dict` with the RCODE set; `Result.error` is `None` | same — RCODEs are **never** turned into exceptions |
+| No response within `timeout` (after retries) | `DnsTimeoutError` | `Result.error` set, `Result.response` is `None` | `timeout` |
+| Connection refused / unreachable nameserver, or no nameservers configured | `NetworkError` | `Result.error` set | `network` |
+| Connection pool saturated beyond `timeout` | `ConnectionPoolExhausted` (not retried) | `Result.error` set | `pool_exhausted` |
+| Unsupported `protocol` string or invalid metadata | `ValueError` / `TypeError` at validation (§5.2) | raised, never becomes a DNS result | — |
+| Malformed/unparseable wire response from server | `ProtocolError` (not retried) | `Result.error` set | `protocol` |
+| Target nameserver blacklisted (pinned, or all defaults blacklisted) | `LameServerError` (not retried, no network attempt) | `Result.error` set | `lame` |
+| UDP response with TC (truncated) flag set | — (not an error) | `Result.response` with TC set; no automatic TCP fallback (§8) | `success` |
+| Valid DNS response with `NXDOMAIN` / `SERVFAIL` / other RCODE | — (not an error) | `Result.response` with RCODE set; `Result.error` is `None` | `success` |
 
 ## 11. Message broker usage patterns (generic, non-prescriptive)
 
@@ -422,11 +483,18 @@ resolver.resolve_stream(from_rabbitmq(consumer), on_result=handle_result)
 - Built with [maturin](https://www.maturin.rs/) (`[tool.maturin]` in `pyproject.toml`); `requires-python >= 3.9`; abi3 wheels for forward binary compatibility across Python minor versions.
 - Local development: `maturin develop`.
 - CI release wheels: maturin + `cibuildwheel` across Linux/macOS/Windows targets.
+  Pushing a `v*` tag runs `.github/workflows/wheels.yml`; after all wheel builds
+  and their tests succeed, a separate Linux job publishes the collected wheels
+  to PyPI using Trusted Publishing (OIDC). Only that job receives
+  `id-token: write` and uses the `pypi` GitHub environment. Configure PyPI's
+  trusted publisher with owner `inabox099`, repository `presolv`, workflow
+  `wheels.yml`, and environment `pypi` before pushing a release tag. See the
+  README's publishing section for setup and release instructions.
 
 ## 13. Testing strategy
 
 - **Rust**: `cargo test` unit tests for `rate_limiter`, `pool`, `health` (failure counting, blacklist expiry, reset-on-success), message-ID rewriting/correlation (duplicate caller IDs, unknown-ID discard), and `transport`, run against a local mock UDP/TCP DNS responder.
-- **Python**: `pytest` suite under `python/tests/` covering `Resolver.resolve` / `resolve_stream` against the same mock nameserver fixture, `response_format` conversion correctness (`message` vs `dict`), error-path behavior under both `raise_on_error` modes, lame-server blacklisting end-to-end (unresponsive mock server → `LameServerError` → recovery after `blacklist_duration`), and backpressure behavior under the `concurrency` bound.
+- **Python**: `pytest` suite under `python/tests/` covering `Resolver.resolve` / `resolve_stream` against the same mock nameserver fixture, `response_format` conversion correctness (`message` vs `dict`), explicit result statuses and metadata snapshots across success/failure paths, lame-server blacklisting end-to-end (unresponsive mock server → `LameServerError` → recovery after `blacklist_duration`), and backpressure behavior under the `concurrency` bound.
 - **Integration tests**: end-to-end tests that simulate real-world usage patterns including high query volumes, mixed transport protocols, and broker-based streaming scenarios.
 
 ## 14. Non-goals / explicitly out of scope (v1)
@@ -463,5 +531,3 @@ for result in resolver.resolve(queries):
 
 resolver.close()
 ```
-
-

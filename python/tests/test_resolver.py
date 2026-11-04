@@ -59,6 +59,7 @@ def test_nxdomain_is_a_response_not_an_error(mock_dns):
     with mk(mock_dns()) as r:
         (res,) = list(r.resolve([Query(qname="nxdomain.example.com")]))
     assert res.error is None and res.response.rcode() == dns.rcode.NXDOMAIN
+    assert res.status is presolv.ResultStatus.SUCCESS
 
 
 def test_results_in_completion_order_with_correct_index(mock_dns):
@@ -93,12 +94,13 @@ def test_blocking_source_does_not_stall_completed_results(mock_dns):
 
 def test_source_exception_surfaces_after_submitted_results(mock_dns):
     def source():
-        yield Query(qname="a.example.com")
+        yield Query(qname="a.example.com", metadata={"probe_id": "before-failure"})
         raise RuntimeError("broker died")
 
     with mk(mock_dns()) as r:
         it = r.resolve(source())
-        assert next(it).index == 0
+        first = next(it)
+        assert first.index == 0 and first.metadata == {"probe_id": "before-failure"}
         with pytest.raises(RuntimeError, match="broker died"):
             next(it)
         with pytest.raises(StopIteration):
@@ -188,3 +190,84 @@ def test_invalid_arguments():
         Resolver(nameservers=["127.0.0.1"], response_format="xml")
     with pytest.raises(ValueError):
         Resolver(nameservers=["127.0.0.1"], concurrency=0)
+
+
+@pytest.mark.parametrize("response_format", ["message", "dict"])
+def test_metadata_survives_out_of_order_completion_and_large_ids(mock_dns, response_format):
+    metadata = [
+        {"probe_id": 2**100, "context": {"tags": ["slow", None, True], "weight": 1.25}},
+        {"probe_id": "fast"},
+    ]
+    with mk(mock_dns(), response_format=response_format) as r:
+        out = list(r.resolve([
+            Query(qname="slow.example.com", metadata=metadata[0]),
+            Query(qname="fast.example.com", metadata=metadata[1]),
+        ]))
+    assert [x.index for x in out] == [1, 0]
+    assert all(x.status is presolv.ResultStatus.SUCCESS for x in out)
+    assert {x.index: x.metadata for x in out} == dict(enumerate(metadata))
+
+
+def test_submission_snapshots_metadata_before_later_mutation(mock_dns):
+    q = Query(qname="slow.example.com", metadata={"probe_id": "original"})
+    pulled = threading.Event()
+    release = threading.Event()
+
+    def source():
+        yield q
+        pulled.set()  # resumed only after the first native submission
+        release.wait(timeout=3)
+
+    with mk(mock_dns()) as r:
+        it = r.resolve(source())
+        try:
+            assert pulled.wait(timeout=3)
+            q.metadata["probe_id"] = "changed"
+            assert next(it).metadata == {"probe_id": "original"}
+        finally:
+            release.set()
+            it.close()
+
+
+def test_repeated_query_and_sessions_have_independent_metadata(mock_dns):
+    q = Query(qname="example.com", metadata={"probe_id": "shared", "tags": []})
+    with mk(mock_dns()) as r:
+        a = r.resolve([q, q])
+        b = r.resolve([Query(qname="example.com", metadata={"probe_id": "other"})])
+        first = next(a)
+        first.metadata["tags"].append("local")
+        second = next(a)
+        other = next(b)
+        a.close()
+        b.close()
+    assert second.metadata == q.metadata == {"probe_id": "shared", "tags": []}
+    assert other.metadata == {"probe_id": "other"}
+
+
+def test_no_nameservers_failure_keeps_metadata():
+    with Resolver(nameservers=[], retries=0) as r:
+        (result,) = list(r.resolve([Query(qname="example.com", metadata={"probe_id": "no-ns"})]))
+    assert result.status is presolv.ResultStatus.NETWORK
+    assert result.metadata == {"probe_id": "no-ns"}
+
+
+def test_source_presolv_error_uses_on_error_and_drains_submitted_result(mock_dns):
+    error = presolv.NetworkError("source failed")
+
+    def source():
+        yield Query(qname="example.com", metadata={"probe_id": "submitted"})
+        raise error
+
+    got, failures = [], []
+    with mk(mock_dns()) as r:
+        r.resolve_stream(source(), got.append, failures.append)
+    assert failures == [error]
+    assert len(got) == 1 and got[0].metadata == {"probe_id": "submitted"}
+
+
+def test_mutated_invalid_metadata_is_a_source_validation_error(mock_dns):
+    q = Query(qname="example.com")
+    q.metadata["invalid"] = object()
+    with mk(mock_dns()) as r:
+        with pytest.raises(TypeError, match="metadata"):
+            list(r.resolve([q]))

@@ -32,14 +32,18 @@ import dns.message
 resolver = presolv.Resolver(rate_limit=200, pool_size=50, concurrency=500)
 
 queries = [
-    presolv.Query(dns.message.make_query("example.com", "A"), nameserver="8.8.8.8", protocol="tcp"),
-    presolv.Query(dns.message.make_query("example.org", "AAAA"), nameserver="1.1.1.1"),
+    presolv.Query(dns.message.make_query("example.com", "A"), nameserver="8.8.8.8",
+                  protocol="tcp", metadata={"probe_id": "probe-001"}),
+    presolv.Query(dns.message.make_query("example.org", "AAAA"), nameserver="1.1.1.1",
+                  metadata={"probe_id": "probe-002"}),
 ]
 
 results = []
 for result in resolver.resolve(queries):
-    if result.error is not None:
-        print(f"query {result.index} failed: {result.error}")
+    if result.status == presolv.ResultStatus.TIMEOUT:
+        print(f"probe {result.metadata['probe_id']} timed out: {result.error}")
+    elif result.error is not None:
+        print(f"probe {result.metadata['probe_id']} failed ({result.status.value}): {result.error}")
     else:
         results.append(result.response)
 
@@ -49,6 +53,43 @@ resolver.close()
 Results arrive in **completion order**, not input order; each `Result`
 carries an `index` matching the position of the original query so you can
 correlate back to the input (e.g. to ack a specific broker message).
+For correlation across services or resolver calls, supply
+`Query(metadata={"probe_id": ...})`: every result echoes that dictionary,
+including failures. Metadata accepts string-keyed dictionaries containing nested
+JSON values, defaults to `{}`, and is deeply copied at query construction and
+again at submission. Mutating the original dictionary cannot change the query;
+mutating the query after submission cannot change an in-flight result.
+Non-string keys, arbitrary objects, cycles, and non-finite numbers are rejected.
+Metadata supports up to 128 nested containers, including the root dictionary.
+
+## Result statuses
+
+Every result has a string-backed `ResultStatus`:
+
+| Status value | Meaning |
+|---|---|
+| `success` | A valid DNS response arrived, including NXDOMAIN/SERVFAIL. |
+| `timeout` | The final attempt timed out after the retry policy ran. |
+| `network` | A transport failure, or no nameservers configured. |
+| `protocol` | An invalid or unparseable response. |
+| `pool_exhausted` | A connection could not be acquired within the timeout. |
+| `lame` | The target nameservers were already blacklisted; no attempt was made. |
+
+Use `result.status.value` for the stable status string and `result.error` for
+typed failure details. Status describes the **final outcome**: a successful
+retry is `success`. Existing nameserver/protocol fields and final-attempt
+`rtt_ms` timing are unchanged. Future releases may add statuses; distributed
+consumers should explicitly handle unrecognized values.
+
+**Migration:** `raise_on_error` has been removed. Completed per-query failures
+always arrive as results through both `resolve()` and `resolve_stream()`.
+Source/validation errors and callback exceptions still propagate (or source
+errors go to `on_error`, when supplied). Keep `response_format="dict"` when
+publishing DNS response payloads as JSON; error objects are not JSON-serializable.
+
+The Rust API similarly adds owned JSON-object `metadata` to `Request` and
+`Outcome`. `Outcome::status()` returns a non-exhaustive `OutcomeStatus`, with
+matching strings via `as_str()`. Include a wildcard arm when matching it.
 
 ## Response formats
 
@@ -116,3 +157,42 @@ maturin develop
 cargo test        # Rust unit + integration tests
 pytest -q         # Python test suite
 ```
+
+## Publishing releases
+
+Pushing a `v*` tag runs the wheel workflow. It builds and tests wheels on
+Linux, macOS, and Windows, then publishes them together to PyPI only after
+all builds succeed. Authentication uses PyPI Trusted Publishing (GitHub OIDC);
+no PyPI API token or GitHub secret is required.
+
+One-time setup:
+
+1. In GitHub, open this repository's **Settings > Environments** and create
+   an environment named `pypi`. Restrict deployment tags to `v*` and, where
+   available, require a maintainer's approval before deployment.
+2. Sign in to PyPI as an owner of `presolv`, then open
+   [presolv's Publishing settings](https://pypi.org/manage/project/presolv/settings/publishing/).
+   Add a **GitHub** trusted publisher with these exact values:
+
+   | Field | Value |
+   |---|---|
+   | Owner | `inabox099` |
+   | Repository | `presolv` |
+   | Workflow filename | `wheels.yml` |
+   | Environment name | `pypi` |
+
+   Use only the workflow filename, not `.github/workflows/wheels.yml`.
+   If the project does not exist yet, register a
+   [pending publisher](https://pypi.org/manage/account/publishing/) with project
+   name `presolv` and the same values.
+3. Before releasing, update the version in `Cargo.toml`, `Cargo.lock`, and
+   `pyproject.toml` to the same unused PyPI version. Commit and push the changes,
+   then create and push the matching tag (for example, `v0.2.0`). Configure
+   Trusted Publishing **before** pushing the tag.
+4. Approve the `pypi` environment deployment if required, and check the
+   workflow's `publish` job. PyPI does not allow overwriting an uploaded
+   distribution; fixes to an already published release need a new version.
+
+The workflow publishes wheels, not a source distribution, and does not create
+a GitHub Release. See the [PyPI setup documentation](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
+for details.

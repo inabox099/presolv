@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::PresolvError;
-use crate::query::{Outcome, Protocol, Request};
+use crate::query::{Metadata, Outcome, Protocol, Request};
 use crate::resolver::{Engine, EngineConfig};
 
 fn parse_addr(ip: &str, port: u16) -> PyResult<SocketAddr> {
@@ -26,6 +27,53 @@ fn fmt_addr(a: SocketAddr) -> String {
         (53, ip) => ip.to_string(),
         (p, IpAddr::V4(ip)) => format!("{ip}:{p}"),
         (p, IpAddr::V6(ip)) => format!("[{ip}]:{p}"),
+    }
+}
+
+fn invalid_metadata(error: serde_json::Error) -> PyErr {
+    PyValueError::new_err(format!("invalid metadata JSON: {error}"))
+}
+
+fn parse_metadata_value(text: &str, depth: usize) -> PyResult<serde_json::Value> {
+    use serde_json::value::RawValue;
+    use serde_json::Value;
+
+    let raw: &RawValue = serde_json::from_str(text).map_err(invalid_metadata)?;
+    let first = raw.get().as_bytes()[0];
+    if matches!(first, b'{' | b'[') && depth >= 128 {
+        return Err(PyValueError::new_err("metadata nesting exceeds 128 levels"));
+    }
+    // Parse containers explicitly so arbitrary_precision's private number key
+    // cannot reinterpret a caller's dictionary as a number.
+    match first {
+        b'{' => {
+            let object: BTreeMap<String, &RawValue> =
+                serde_json::from_str(raw.get()).map_err(invalid_metadata)?;
+            let object = object
+                .into_iter()
+                .map(|(key, value)| Ok((key, parse_metadata_value(value.get(), depth + 1)?)))
+                .collect::<PyResult<Metadata>>()?;
+            Ok(Value::Object(object))
+        }
+        b'[' => {
+            let values: Vec<&RawValue> =
+                serde_json::from_str(raw.get()).map_err(invalid_metadata)?;
+            let values = values
+                .into_iter()
+                .map(|value| parse_metadata_value(value.get(), depth + 1))
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok(Value::Array(values))
+        }
+        _ => {
+            let value: Value = serde_json::from_str(raw.get()).map_err(invalid_metadata)?;
+            if let Value::Number(number) = &value {
+                let text = number.to_string();
+                if text.contains(['.', 'e', 'E']) && !number.as_f64().is_some_and(f64::is_finite) {
+                    return Err(PyValueError::new_err("metadata numbers must be finite"));
+                }
+            }
+            Ok(value)
+        }
     }
 }
 
@@ -134,12 +182,14 @@ pub struct Session {
 
 #[pymethods]
 impl Session {
+    #[pyo3(signature = (index, wire, nameserver, protocol, metadata_json = "{}"))]
     fn submit(
         &self,
         index: usize,
         wire: Cow<'_, [u8]>,
         nameserver: Option<(String, u16)>,
         protocol: &str,
+        metadata_json: &str,
     ) -> PyResult<()> {
         let protocol = Protocol::parse(protocol)
             .ok_or_else(|| PyValueError::new_err(format!("unsupported protocol: {protocol:?}")))?;
@@ -147,11 +197,17 @@ impl Session {
             Some((ip, port)) => Some(parse_addr(&ip, port)?),
             None => None,
         };
+        let value = parse_metadata_value(metadata_json, 0)?;
+        let metadata: Metadata = match value {
+            serde_json::Value::Object(object) => object,
+            _ => return Err(PyValueError::new_err("metadata must be a JSON object")),
+        };
         let req = Request {
             index,
             wire: wire.into_owned(),
             nameserver,
             protocol,
+            metadata,
         };
         let (engine, tx, token) = (self.engine.clone(), self.tx.clone(), self.token.clone());
         self.handle.spawn(async move {
@@ -201,6 +257,8 @@ impl Session {
             o.rtt_ms,
             lame_ns,
             retry_in,
+            serde_json::to_string(&o.metadata)
+                .map_err(|e| PyRuntimeError::new_err(format!("cannot encode metadata: {e}")))?,
         );
         Ok(Some(tup.into_pyobject(py)?.into_any()))
     }

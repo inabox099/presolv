@@ -1,11 +1,54 @@
 from __future__ import annotations
 
 import ipaddress
-from dataclasses import dataclass
-from typing import Literal, Optional, Union
+import math
+from dataclasses import dataclass, field
+from typing import Dict, List, Literal, Optional, Union
 
 import dns.flags
 import dns.message
+
+JSONValue = Union[None, bool, int, float, str, List["JSONValue"], Dict[str, "JSONValue"]]
+Metadata = Dict[str, JSONValue]
+
+
+def snapshot_metadata(metadata: Metadata) -> Metadata:
+    active: set[int] = set()
+
+    def copy_value(value: JSONValue) -> JSONValue:
+        if value is None or isinstance(value, (str, bool, int)):
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError("metadata numbers must be finite")
+            return value
+        if not isinstance(value, (dict, list)):
+            raise TypeError("metadata values must be JSON-compatible")
+        identity = id(value)
+        if identity in active:
+            raise ValueError("metadata must not contain cycles")
+        if len(active) >= 128:
+            raise ValueError("metadata nesting exceeds 128 levels")
+        active.add(identity)
+        try:
+            if isinstance(value, list):
+                return [copy_value(item) for item in value]
+            return copy_object(value)
+        finally:
+            active.remove(identity)
+
+    def copy_object(value: Metadata) -> Metadata:
+        out: Metadata = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("metadata keys must be strings")
+            out[key] = copy_value(item)
+        return out
+
+    if not isinstance(metadata, dict):
+        raise TypeError("metadata must be a dictionary")
+    active.add(id(metadata))
+    return copy_object(metadata)
 
 
 @dataclass(frozen=True)
@@ -20,8 +63,10 @@ class Query:
     checking_disabled: bool = False
     dnssec_ok: bool = False
     flags: int = 0
+    metadata: Metadata = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", snapshot_metadata(self.metadata))
         if self.protocol not in ("udp", "tcp"):
             raise ValueError(f"unsupported protocol: {self.protocol!r}")
         if self.nameserver is not None:

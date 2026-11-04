@@ -53,4 +53,7 @@ def from_native(
         return LameServerError(
             message, index=index, nameservers=nameservers, retry_at=time.time() + retry_in
         )
-    return _KINDS.get(kind, PresolvError)(message, index=index)
+    cls = _KINDS.get(kind)
+    if cls is None:
+        raise RuntimeError(f"unknown native error kind: {kind!r}")
+    return cls(message, index=index)

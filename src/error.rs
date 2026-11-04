@@ -16,13 +16,7 @@ pub enum PresolvError {
 
 impl PresolvError {
     pub fn kind(&self) -> &'static str {
-        match self {
-            PresolvError::Timeout => "timeout",
-            PresolvError::Network(_) => "network",
-            PresolvError::Protocol(_) => "protocol",
-            PresolvError::PoolExhausted => "pool_exhausted",
-            PresolvError::Lame { .. } => "lame",
-        }
+        crate::query::OutcomeStatus::from(self).as_str()
     }
 }
 
