@@ -185,9 +185,11 @@ One-time setup:
    If the project does not exist yet, register a
    [pending publisher](https://pypi.org/manage/account/publishing/) with project
    name `presolv` and the same values.
-3. Before releasing, update the version in `Cargo.toml`, `Cargo.lock`, and
-   `pyproject.toml` to the same unused PyPI version. Commit and push the changes,
-   then create and push the matching tag (for example, `v0.2.0`). Configure
+3. Before releasing, update the version in `Cargo.toml`, `Cargo.lock`,
+   `pyproject.toml`, and the native-version assertion in `python/tests/test_smoke.py`
+   to the same unused PyPI version. Commit and push the changes, and wait for CI
+   to pass on Linux, macOS, and Windows before creating and pushing the matching
+   tag (for example, `v0.2.1`). Configure
    Trusted Publishing **before** pushing the tag.
 4. Approve the `pypi` environment deployment if required, and check the
    workflow's `publish` job. PyPI does not allow overwriting an uploaded

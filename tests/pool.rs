@@ -111,7 +111,8 @@ async fn sweep_evicts_connections_idle_past_timeout() {
 async fn connect_failure_is_not_cached() {
     let p = Pool::new(10, Duration::from_secs(60));
     let dead = closed_tcp_addr();
-    let r = p.get(dead, Tcp, dl(1000)).await;
-    assert!(matches!(r, Err(PresolvError::Network(_))));
+    // Windows may take several seconds to report connection refused on loopback.
+    let r = p.get(dead, Tcp, dl(10000)).await;
+    assert!(matches!(r, Err(PresolvError::Network(_))), "{:?}", r.err());
     assert_eq!(p.len(), 0);
 }

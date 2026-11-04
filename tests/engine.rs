@@ -160,19 +160,22 @@ async fn protocol_error_is_not_retried_and_does_not_count_as_lame() {
 
 #[tokio::test]
 async fn network_error_is_retried() {
-    let dead = closed_tcp_addr();
-    // Windows CI runners (Hyper-V loopback) can take noticeably longer than Linux/macOS
-    // to signal connection-refused on a closed port; give it generous headroom so this
-    // test observes the actual Network error rather than timing out first.
+    // EOF gives a deterministic network error without OS-dependent connect-refused delays.
+    let m = Mock::spawn(Arc::new(|_| Reply::Close)).await;
     let e = Engine::new(EngineConfig {
-        timeout: Duration::from_millis(2000),
+        timeout: Duration::from_secs(2),
         retries: 2,
-        ..fast(vec![dead])
+        ..fast(vec![m.addr])
     });
     let o = e.execute(req(0, b'a', None, Protocol::Tcp)).await;
-    assert!(matches!(o.result, Err(PresolvError::Network(_))));
+    assert!(
+        matches!(o.result, Err(PresolvError::Network(_))),
+        "{:?}",
+        o.result
+    );
     assert_eq!(o.status().as_str(), "network");
     assert_eq!(o.metadata["probe_id"], 0);
+    assert_eq!(m.received(), 3, "1 attempt + 2 retries");
 }
 
 #[tokio::test]
