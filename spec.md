@@ -118,7 +118,7 @@ class Resolver:
 | `timeout` | `5.0` | Per-attempt timeout in seconds (not cumulative across retries). Each attempt's timeout covers connection-pool acquisition, send, and response wait — a query's worst-case wall time is therefore `(retries + 1) * timeout` plus any rate-limiter wait. |
 | `retries` | `2` | Number of retry attempts after the first failed attempt. Only `DnsTimeoutError` and transient `NetworkError` failures are retried; `ConnectionPoolExhausted` and `ProtocolError` are never retried. Each attempt (including retries) consumes its own rate-limiter token. When the resolver has multiple nameservers and the query does not pin one, each retry advances to the next nameserver in the list (see §9). |
 | `rate_limit` | `None` | Global queries-per-second cap across *all* nameservers/protocols. `None` = unlimited. |
-| `burst` | `None` | Token-bucket burst size (int). Only meaningful when `rate_limit` is set; defaults to `max(1, ceil(rate_limit))` (i.e. roughly one second of burst) if unset. |
+| `burst` | `None` | Token-bucket burst size (int). Only meaningful when `rate_limit` is set. Defaults to `1` when unset, which disables bursting entirely: calls are strictly paced `1/rate_limit` seconds apart, with no credit accumulated from idle time. Pass an explicit value \> 1 to allow that many queries through immediately after an idle period (classic token-bucket burst). |
 | `pool_size` | `100` | Maximum number of concurrent pooled connections, summed across *all* `(nameserver, protocol)` keys (global cap, not per-nameserver). |
 | `idle_timeout` | `60.0` | Seconds a pooled connection may sit idle before being evicted. |
 | `concurrency` | `1000` | Maximum number of in-flight queries. A query counts as in-flight from submission until its `Result` is consumed by the caller (yielded by the iterator or delivered to `on_result`) — the output channel is bounded by the same budget, so a slow consumer applies backpressure all the way back to the input side and total buffered results stay bounded. Submitting a new query blocks (GIL released) once this many are in flight. Independent of `pool_size`. |
@@ -173,7 +173,7 @@ class Query:
             object.__setattr__(self, "message", message)
 ```
 
-- `message`: a pre-built `dns.message.Message` (e.g. from `dns.message.make_query`, or a non-query message such as an update). Mutually exclusive with `qname`. When provided, it is used as-is — none of the flag fields below are applied.
+- `message`: a pre-built `dns.message.Message` (e.g. from `dns.message.make_query`, or a non-query message such as an update). Mutually exclusive with `qname`. When provided, it is used as-is — none of the flag fields below are applied. Presolv's engine only reads/rewrites the 2-byte DNS message ID for in-flight correlation (§6) and is otherwise opcode-agnostic, so `dns.update.Update` (DDNS, RFC 2136) and any other non-`QUERY` opcode message round-trip transparently — construct it with `dnspython` and pass it as `message`. Note: with `response_format="dict"`, the dict's section keys are always named `question`/`answer`/`authority`/`additional` (query terminology) even for an `UPDATE` response, where RFC 2136 calls those sections `zone`/`prerequisite`/`update`/`additional`; the record contents are correct, only the key names follow query naming.
 - `qname`: the query name as a string (e.g. `"example.com"`), used together with `rdtype` to build a simple query internally. Mutually exclusive with `message`.
 - `port`: target nameserver port. `None` (default) uses port 53. Must be in `1..65535`, else `ValueError`.
 - `rdtype`: record type for the `qname` shorthand, as a string or int (e.g. `"A"`, `"AAAA"`, `"MX"`). Defaults to `"A"`. Ignored when `message` is provided.
@@ -397,7 +397,7 @@ Conventions:
 
 ## 7. Rate limiting & connection pooling
 
-- **Rate limiter**: a single token bucket shared across all queries, regardless of target nameserver or protocol. Configured via `rate_limit` (queries/sec) and `burst`. `rate_limit=None` means unlimited.
+- **Rate limiter**: a single token bucket shared across all queries, regardless of target nameserver or protocol. Configured via `rate_limit` (queries/sec) and `burst`. `rate_limit=None` means unlimited. `burst` defaults to `1` (strict pacing, no burst); set it explicitly to allow bursts after idle periods.
 - **Connection pool**: a single pool whose *total* size across all `(nameserver, protocol)` keys is capped by `pool_size`. Idle connections are evicted after `idle_timeout` seconds. When the pool is at capacity and a connection for a *new* key is needed, the least-recently-used **idle** connection (any key) is evicted to make room; if no connection is idle, the request queues. Queued requests are bounded by the attempt's `timeout`; if a connection cannot be obtained within it, the query fails with `ConnectionPoolExhausted` (not retried).
 - This is a deliberate **v1 scope decision**: rate limiting and pooling are *not* partitioned per nameserver or protocol. A workload hitting many different nameservers shares one global budget. Per-nameserver/per-protocol granularity is a natural v2 extension (see §14) but is out of scope for this spec.
 

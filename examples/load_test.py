@@ -26,13 +26,13 @@ def _drain_for(it, duration):
 
 def measure_qps(mock, concurrency):
     with p.Resolver(
-        nameservers=['127.0.0.1'], 
+        nameservers=['192.168.0.126'],
         timeout=5.0, 
         retries=2, 
         concurrency=concurrency,
         response_format="dict") as r:
 
-        queries = (p.Query(qname="ok.example.com") for _ in itertools.count())
+        queries = (p.Query(qname="rpi4.namedi.org") for _ in itertools.count())
         it = r.resolve(queries)
         _drain_for(it, WARMUP_SECONDS)  # exclude connection/pool warm-up from the timing
 

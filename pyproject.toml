@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "presolv"
-version = "0.2.1"
+version = "0.2.2"
 description = "High-performance bulk/streaming DNS resolver (Rust core, dnspython API)"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
@@ -31,7 +31,11 @@ build = "cp39-*"            # abi3 wheel: one build per platform covers all Pyth
 skip = "*-musllinux_i686 *-win32 *_i686"
 test-requires = ["pytest"]
 test-command = "pytest {project}/python/tests -q"
+# Linux aarch64 wheels are built under QEMU emulation (see wheels.yml); running
+# the test suite there as well as building is slow and not worth the CI time.
+test-skip = "*-manylinux_aarch64 *-musllinux_aarch64"
 
 [tool.cibuildwheel.linux]
+archs = ["x86_64", "aarch64"]
 before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
 environment = { PATH = "$HOME/.cargo/bin:$PATH" }

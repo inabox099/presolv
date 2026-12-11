@@ -8,7 +8,13 @@ draining queues, or feeding results to/from message brokers.
 - **Throughput**: all network I/O is asynchronous (tokio) regardless of the
   synchronous Python API.
 - **Bounded resources**: a global rate limiter and connection pool cap
-  concurrency against downstream nameservers.
+  concurrency against downstream nameservers. By default (`burst` unset) the
+  limiter paces requests strictly at `1/rate_limit` seconds apart with no
+  burst; pass `burst=N` to allow up to `N` queries through immediately after
+  an idle gap.
+- **Opcode-agnostic**: presolv forwards whatever `dns.message.Message` you
+  give it, including non-`QUERY` opcodes such as `dns.update.Update` (DDNS,
+  RFC 2136) — see `examples/ddns_update.py`.
 - **Streaming-friendly**: `resolve()`/`resolve_stream()` accept any iterable
   — lists, generators, or a generator wrapping a broker consumer — and
   presolv has no broker-specific dependencies.
@@ -22,6 +28,13 @@ See `spec.md` for the full design; this README covers install and usage.
 ```bash
 pip install presolv
 ```
+
+Prebuilt wheels (abi3, Python ≥ 3.9) are published for Linux (`x86_64`,
+`aarch64`, both manylinux and musllinux), macOS (`arm64`), and Windows
+(`AMD64`). A source distribution is also published for other
+platforms/architectures; building from it requires a Rust toolchain (`cargo`)
+on the install machine, since `pip` will invoke `maturin` to compile the
+extension.
 
 ## Example
 
@@ -139,15 +152,6 @@ randomness only (ports are not randomized per query, unlike a traditional
 stub resolver opening a fresh socket per request). Use presolv against
 operator-chosen/trusted resolvers, not over hostile networks.
 
-## Out of scope (v1)
-
-- DNS-over-TLS (DoT) and DNS-over-HTTPS (DoH) — `"udp"`/`"tcp"` only.
-- Automatic TCP fallback on a truncated (TC-flagged) UDP response — the
-  truncated response is returned as-is; resubmit with `protocol="tcp"` if
-  needed.
-- DNSSEC validation, response caching, an asyncio-native API, and built-in
-  broker adapter classes.
-
 ## Development
 
 ```bash
@@ -157,44 +161,3 @@ maturin develop
 cargo test        # Rust unit + integration tests
 pytest -q         # Python test suite
 ```
-
-## Publishing releases
-
-Pushing a `v*` tag runs the wheel workflow. It builds and tests wheels on
-Linux, macOS, and Windows, then publishes them together to PyPI only after
-all builds succeed. Authentication uses PyPI Trusted Publishing (GitHub OIDC);
-no PyPI API token or GitHub secret is required.
-
-One-time setup:
-
-1. In GitHub, open this repository's **Settings > Environments** and create
-   an environment named `pypi`. Restrict deployment tags to `v*` and, where
-   available, require a maintainer's approval before deployment.
-2. Sign in to PyPI as an owner of `presolv`, then open
-   [presolv's Publishing settings](https://pypi.org/manage/project/presolv/settings/publishing/).
-   Add a **GitHub** trusted publisher with these exact values:
-
-   | Field | Value |
-   |---|---|
-   | Owner | `inabox099` |
-   | Repository | `presolv` |
-   | Workflow filename | `wheels.yml` |
-   | Environment name | `pypi` |
-
-   Use only the workflow filename, not `.github/workflows/wheels.yml`.
-   If the project does not exist yet, register a
-   [pending publisher](https://pypi.org/manage/account/publishing/) with project
-   name `presolv` and the same values.
-3. Before releasing, update the version in `Cargo.toml`, `Cargo.lock`,
-   `pyproject.toml`, and the native-version assertion in `python/tests/test_smoke.py`
-   to the same unused PyPI version. Commit and push the changes, and wait for CI
-   to pass on Linux, macOS, and Windows before creating and pushing the matching
-   tag (for example, `v0.2.1`). Configure
-   Trusted Publishing **before** pushing the tag.
-4. Approve the `pypi` environment deployment if required, and check the
-   workflow's `publish` job. PyPI does not allow overwriting an uploaded
-   distribution; fixes to an already published release need a new version.
-
-The workflow publishes wheels, not a source distribution, and does not create
-a GitHub Release. See the [PyPI setup documentation](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
-for details.
