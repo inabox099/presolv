@@ -105,7 +105,11 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let t2 = Instant::now();
         l.acquire().await;
-        assert_eq!(t2.elapsed(), Duration::ZERO, "idle time grants only 1 token");
+        assert_eq!(
+            t2.elapsed(),
+            Duration::ZERO,
+            "idle time grants only 1 token"
+        );
         l.acquire().await;
         assert!(t2.elapsed() >= interval);
     }
